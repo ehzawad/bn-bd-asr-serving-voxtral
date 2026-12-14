@@ -22,6 +22,7 @@ vLLM listens on localhost only, behind nginx: the snapshot needs vLLM's dev-mode
 and /wake_up routes, which VLLM_API_KEY does not guard, so nginx passes on /v1/* and
 /health and nothing else.
 """
+import os
 import subprocess
 import threading
 import time
@@ -34,6 +35,12 @@ APP_NAME = "voxtral-mini-bn-inference"
 MODEL_REPO = "ehzawad/Voxtral-Mini-3B-2507-bn-BD"
 # The original BF16 weights: the snapshot the benchmark scored.
 MODEL_REVISION = "d1c7aeb0cd18f8a7a057bf756df5ee2ccb7aebcd"  # the benchmarked BF16 snapshot
+# That commit is no longer on the Hub (the repo's history was rewritten after the benchmark), so the
+# service serves it from the copy download_weights put in the Volume and never asks the Hub at boot:
+# a full boot that has to resolve a missing revision makes vLLM exit and the container crash-loop.
+HF_CACHE_DIR = "/root/.cache/huggingface"  # the hf_cache Volume's mount point
+MODEL_DIR = f"{HF_CACHE_DIR}/hub/models--{MODEL_REPO.replace('/', '--')}/snapshots/{MODEL_REVISION}"
+MODEL_FILES = ("consolidated.safetensors", "params.json", "tekken.json")
 SERVED_MODEL_NAME = "voxtral-mini-bn-bd"
 PUBLIC_PORT, VLLM_PORT = 8000, 8001
 MINUTES = 60
@@ -76,27 +83,28 @@ app = modal.App(APP_NAME)
 @app.function(
     image=image,
     secrets=[hf_secret],
-    volumes={"/root/.cache/huggingface": hf_cache},
+    volumes={HF_CACHE_DIR: hf_cache},
     timeout=60 * MINUTES,
 )
-def download_weights():
-    """Fetch only the Mistral-format files vLLM loads (the repo also ships HF shards)."""
+def download_weights(revision: str = MODEL_REVISION):
+    """Fetch only the Mistral-format files vLLM loads (the repo also ships HF shards).
+
+    MODEL_REVISION is gone from the Hub, so on an empty Volume pass a commit that exists
+    (`--revision <sha>`) and set MODEL_REVISION to the same sha before deploying.
+    """
     from huggingface_hub import snapshot_download
 
     path = snapshot_download(
         MODEL_REPO,
-        revision=MODEL_REVISION,
-        allow_patterns=["consolidated.safetensors", "params.json", "tekken.json",
-                        "README.md", "LICENSE*", "NOTICE"],
+        revision=revision,
+        allow_patterns=[*MODEL_FILES, "README.md", "LICENSE*", "NOTICE"],
     )
     hf_cache.commit()
-    print(f"cached {MODEL_REPO}@{MODEL_REVISION} at {path}")
+    print(f"cached {MODEL_REPO}@{revision} at {path}")
 
 
 VLLM_CMD = [
-    "vllm", "serve", MODEL_REPO,
-    "--revision", MODEL_REVISION,
-    "--tokenizer-revision", MODEL_REVISION,
+    "vllm", "serve", MODEL_DIR,  # a local Mistral-format directory: no Hub lookups, no revision flags
     "--served-model-name", SERVED_MODEL_NAME,
     "--tokenizer-mode", "mistral",
     "--config-format", "mistral",
@@ -186,7 +194,7 @@ def _warm_up_request() -> tuple[bytes, dict]:
     cpu=4,
     memory=24576,  # the sleeping engine keeps its weights (~9 GB) in CPU RAM in the snapshot
     secrets=[hf_secret, api_key],
-    volumes={"/root/.cache/huggingface": hf_cache, "/root/.cache/vllm": vllm_cache},
+    volumes={HF_CACHE_DIR: hf_cache, "/root/.cache/vllm": vllm_cache},
     scaledown_window=10 * MINUTES,  # idle time before the GPU is released
     timeout=10 * MINUTES,
     startup_timeout=20 * MINUTES,  # a full boot (no snapshot yet) is ~4.5 minutes
@@ -200,7 +208,13 @@ class Voxtral:
     def boot(self):
         """Before the snapshot: vLLM loaded, compiled, warmed, then asleep."""
         t0 = time.monotonic()
-        self.vllm = subprocess.Popen(VLLM_CMD)
+        missing = [f for f in MODEL_FILES if not Path(MODEL_DIR, f).is_file()]
+        if missing:
+            raise RuntimeError(
+                f"{MODEL_REPO}@{MODEL_REVISION} is not in the voxtral-bn-hf-cache Volume (missing {missing}); "
+                "run download_weights with a revision that exists on the Hub and set MODEL_REVISION to it")
+        # Offline: everything vLLM needs is in MODEL_DIR, so the Hub can't fail a boot.
+        self.vllm = subprocess.Popen(VLLM_CMD, env={**os.environ, "HF_HUB_OFFLINE": "1"})
         while not _healthy():
             if self.vllm.poll() is not None:
                 raise RuntimeError(f"vLLM exited with code {self.vllm.returncode}")
